@@ -168,3 +168,65 @@ async def test_verify_all_skips_tunnel_cnames(monkeypatch):
 async def _coro(value):
     """Wrap a plain value in an awaitable so it can stand in for an async method."""
     return value
+
+
+# --- records replaced or removed in Cloudflare behind our back -------------
+
+TUNNEL = "8df7b24a-0000-0000-0000-000000000000.cfargotunnel.com"
+
+
+def _engine(monkeypatch, cf):
+    eng = DDNSEngine()
+    eng.cf = cf
+    monkeypatch.setattr(eng, "get_current_ip", lambda: _coro("203.0.113.5"))
+    monkeypatch.setattr(eng, "get_current_ipv6", lambda: _coro(None))
+    return eng
+
+
+def _row(row_id):
+    sess = get_session()
+    try:
+        return sess.get(ManagedRecord, row_id)
+    finally:
+        sess.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("live_id", ["r-old", "r-new"])
+async def test_run_once_never_overwrites_a_tunnel(monkeypatch, live_id):
+    """Covers both an id converted in place and an A record replaced by a tunnel."""
+    rid = _add_record(zone_id="z1", zone_name="example.com", record_id="r-old",
+                      record_name="app.example.com", record_type="A", enabled=True, last_ip="198.51.100.1")
+    cf = FakeCF({"z1": [{"id": live_id, "name": "app.example.com", "type": "CNAME", "content": TUNNEL}]})
+    await _engine(monkeypatch, cf).run_once()
+    assert cf.updates == []
+    assert _row(rid).enabled is True
+
+
+@pytest.mark.asyncio
+async def test_run_once_relinks_a_recreated_record(monkeypatch):
+    rid = _add_record(zone_id="z1", zone_name="example.com", record_id="r-old", record_name="app.example.com",
+                      record_type="A", enabled=True, proxied=False, last_ip="198.51.100.1")
+    cf = FakeCF({"z1": [{"id": "r-new", "name": "app.example.com", "type": "A",
+                         "content": "198.51.100.1", "proxied": True, "ttl": 1}]})
+    await _engine(monkeypatch, cf).run_once()
+    assert [(u["record_id"], u["ip"], u["proxied"]) for u in cf.updates] == [("r-new", "203.0.113.5", True)]
+    row = _row(rid)
+    assert (row.record_id, row.last_ip, row.proxied) == ("r-new", "203.0.113.5", True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body,still_enabled", [
+    ('{"errors": [{"code": 81044, "message": "Record does not exist."}]}', False),
+    ('{"errors":[{"code":10000,"message":"Authentication error"}]}', True),
+])
+async def test_run_once_stops_only_when_the_record_is_gone(monkeypatch, body, still_enabled):
+    rid = _add_record(zone_id="z1", zone_name="example.com", record_id="r-old",
+                      record_name="app.example.com", record_type="A", enabled=True, last_ip="198.51.100.1")
+    cf = FakeCF({"z1": []})
+
+    async def fail(*a, **kw):
+        raise RuntimeError(f"PUT -> 4xx: {body}")
+    cf.update_dns_record = fail
+    await _engine(monkeypatch, cf).run_once()
+    assert _row(rid).enabled is still_enabled
