@@ -8,6 +8,7 @@ import asyncio
 import json
 import logging
 import os
+import time
 from datetime import datetime
 from typing import Optional
 
@@ -41,54 +42,56 @@ class DDNSEngine:
         self.current_ipv6: Optional[str] = None       # IPv6 (None if disabled / undetected)
         self.last_update: Optional[datetime] = None
         self.last_error: Optional[str] = None
-        self._tunnel_names: set = set()               # names already logged as tunnel-owned
+        self._last_resync: Optional[float] = None     # monotonic time of the last full check against Cloudflare
 
     async def _resolve_live(self, rec: ManagedRecord, zone_cache: dict) -> bool:
         """Match a ManagedRecord to what Cloudflare has now, before writing to it.
 
         A record can be deleted and recreated under a new id, or replaced by a
-        cloudflared tunnel, while our row still holds the old id. Relinks the row
-        when the same name+type exists under a new id. Returns False when a
-        tunnel owns the name and it must not be written.
+        CNAME (usually a cloudflared tunnel), while our row still holds the old
+        state. Returns False, and disables the row, when a CNAME owns the name.
+        Otherwise copies the live id, proxy flag and TTL onto the row, so a write
+        only ever changes the address.
         """
         if rec.zone_id not in zone_cache:
             zone_cache[rec.zone_id] = await self.cf.list_dns_records(rec.zone_id)
         live = zone_cache[rec.zone_id]
-        if any(_is_tunnel_cname(r) and (r.get("id") == rec.record_id or r.get("name") == rec.record_name)
-               for r in live):
-            if rec.record_name not in self._tunnel_names:
-                self._tunnel_names.add(rec.record_name)
-                log.info("%s is served by a cloudflared tunnel; leaving it alone", rec.record_name)
+        cname = next(
+            (r for r in live if r.get("type") == "CNAME"
+             and (r.get("id") == rec.record_id or r.get("name") == rec.record_name)),
+            None,
+        )
+        if cname:
+            self._disable(rec)
+            log.info("%s is now %s; stopped managing it", rec.record_name,
+                     "served by a cloudflared tunnel" if _is_tunnel_cname(cname) else "a CNAME")
             return False
-        self._tunnel_names.discard(rec.record_name)
-        if any(r.get("id") == rec.record_id for r in live):
-            return True
-        match = next(
+        match = next((r for r in live if r.get("id") == rec.record_id), None) or next(
             (r for r in live if r.get("name") == rec.record_name and r.get("type") == rec.record_type),
             None,
         )
-        if match:
-            s = get_session()
-            try:
-                taken = s.query(ManagedRecord).filter(ManagedRecord.record_id == match["id"]).first()
-                fresh = s.get(ManagedRecord, rec.id)
-                if fresh and not taken:
-                    log.info("Relinked %s (%s): %s -> %s", rec.record_name, rec.record_type,
-                             rec.record_id, match["id"])
-                    # Keep the proxy/TTL choice made on the recreated record.
-                    rec.record_id = fresh.record_id = match["id"]
-                    rec.proxied = fresh.proxied = bool(match.get("proxied", rec.proxied))
-                    rec.ttl = fresh.ttl = int(match.get("ttl", rec.ttl))
-                    s.commit()
-            finally:
-                s.close()
+        if not match:
+            return True
+        s = get_session()
+        try:
+            fresh = s.get(ManagedRecord, rec.id)
+            if not fresh:
+                return False
+            if match["id"] != rec.record_id:
+                if s.query(ManagedRecord).filter(ManagedRecord.record_id == match["id"]).first():
+                    return True
+                log.info("Relinked %s (%s): %s -> %s", rec.record_name, rec.record_type,
+                         rec.record_id, match["id"])
+                rec.record_id = fresh.record_id = match["id"]
+            rec.proxied = fresh.proxied = bool(match.get("proxied", rec.proxied))
+            rec.ttl = fresh.ttl = int(match.get("ttl", rec.ttl))
+            s.commit()
+        finally:
+            s.close()
         return True
 
-    def _stop_managing_if_gone(self, rec: ManagedRecord, err: Exception) -> None:
-        """Disable a row whose Cloudflare record no longer exists (error 81044),
-        so it is reported once instead of failing on every pass."""
-        if '"code":81044' not in str(err).replace(" ", ""):
-            return
+    @staticmethod
+    def _disable(rec: ManagedRecord) -> None:
         s = get_session()
         try:
             fresh = s.get(ManagedRecord, rec.id)
@@ -97,6 +100,13 @@ class DDNSEngine:
                 s.commit()
         finally:
             s.close()
+
+    def _stop_managing_if_gone(self, rec: ManagedRecord, err: Exception) -> None:
+        """Disable a row whose Cloudflare record no longer exists (error 81044),
+        so it is reported once instead of failing on every pass."""
+        if '"code":81044' not in str(err).replace(" ", ""):
+            return
+        self._disable(rec)
         log.warning("%s no longer exists in Cloudflare; stopped managing it", rec.record_name)
 
     def _record_ip_change(self, previous_ip: Optional[str], new_ip: str, note: str) -> None:
@@ -193,10 +203,13 @@ class DDNSEngine:
                     continue
                 if sess.get(ManagedRecord, match["id"]):
                     continue
-                # Skip duplicate by record_id (unique constraint)
+                # Skip names we already have a row for, including ones since disabled
                 existing = (
                     sess.query(ManagedRecord)
-                    .filter(ManagedRecord.record_id == match["id"])
+                    .filter(
+                        (ManagedRecord.record_id == match["id"])
+                        | ((ManagedRecord.record_name == fqdn) & (ManagedRecord.record_type == match["type"]))
+                    )
                     .first()
                 )
                 if existing:
@@ -209,8 +222,8 @@ class DDNSEngine:
                         record_name=fqdn,
                         record_type=match["type"],
                         enabled=True,
-                        proxied=bool(item.get("proxied", settings.default_proxied)),
-                        ttl=int(item.get("ttl", settings.default_ttl)),
+                        proxied=bool(match.get("proxied", item.get("proxied", settings.default_proxied))),
+                        ttl=int(match.get("ttl", item.get("ttl", settings.default_ttl))),
                         source="legacy-config",
                     )
                 )
@@ -295,21 +308,32 @@ class DDNSEngine:
                      if r.get("name") == fqdn and r.get("type") == rtype),
                     None,
                 )
-                # Guard: never adopt/clobber a cloudflared tunnel CNAME for this host.
-                tunnel = next(
+                # Guard: never adopt/clobber a CNAME (usually a cloudflared tunnel) for this host.
+                cname = next(
                     (r for r in zone_records_cache[zid]
-                     if r.get("name") == fqdn and _is_tunnel_cname(r)),
+                     if r.get("name") == fqdn and r.get("type") == "CNAME"),
                     None,
                 )
-                if tunnel:
-                    self._set_reconcile_error(
-                        host.id, f"{fqdn} is a cloudflared tunnel CNAME; refusing to manage")
-                    log.warning("annotation-manage: %s is a tunnel CNAME -- skipping", fqdn)
+                if cname:
+                    kind = "cloudflared tunnel CNAME" if _is_tunnel_cname(cname) else "CNAME"
+                    self._set_reconcile_error(host.id, f"{fqdn} is a {kind}; refusing to manage")
+                    log.warning("annotation-manage: %s is a %s -- skipping", fqdn, kind)
                     continue
 
                 if existing:
                     record_id = existing["id"]
                     log.info("annotation-manage: adopting existing %s (%s) %s", fqdn, rtype, record_id)
+                    # Explicit annotations win; otherwise keep the record's own settings.
+                    want = {}
+                    if host.desired_proxied is not None and host.desired_proxied != bool(existing.get("proxied")):
+                        want["proxied"] = host.desired_proxied
+                    if host.desired_ttl is not None and host.desired_ttl != int(existing.get("ttl", 1)):
+                        want["ttl"] = host.desired_ttl
+                    if want:
+                        await self.cf.patch_dns_record(zid, record_id, **want)
+                        existing.update(want)
+                    proxied = bool(existing.get("proxied", proxied))
+                    ttl = int(existing.get("ttl", ttl))
                 else:
                     created = await self.cf.create_dns_record(
                         zone_id=zid, name=fqdn, ip=content,
@@ -408,6 +432,13 @@ class DDNSEngine:
         finally:
             sess.close()
 
+        # Hourly, and on the first pass, check every row against Cloudflare even if
+        # the IP is unchanged, so a name that moved is released before the next change.
+        now = time.monotonic()
+        resync = self._last_resync is None or now - self._last_resync >= settings.cf_resync_interval_seconds
+        if resync:
+            self._last_resync = now
+
         zone_cache: dict = {}
         for rec in records:
             target_ip = self._ip_for_type(rec.record_type, ipv4, ipv6)
@@ -417,10 +448,11 @@ class DDNSEngine:
                 if (rec.record_type or "").upper() == "AAAA" and not ipv6:
                     log.debug("Skipping AAAA %s: no IPv6 detected (ipv6_endpoint set?)", rec.record_name)
                 continue
-            if rec.last_ip == target_ip:
+            unchanged = rec.last_ip == target_ip
+            if unchanged and not resync:
                 continue
             try:
-                if not await self._resolve_live(rec, zone_cache):
+                if not await self._resolve_live(rec, zone_cache) or unchanged:
                     continue
                 await self.cf.update_dns_record(
                     rec.zone_id, rec.record_id, rec.record_name,
@@ -483,7 +515,7 @@ class DDNSEngine:
                 result["in_sync"] += 1
                 continue
             try:
-                # Never touch tunnel CNAMEs (cloudflared owns them)
+                # Never touch a name a CNAME owns (cloudflared tunnels included)
                 if not await self._resolve_live(rec, zone_cache):
                     result["in_sync"] += 1
                     continue
@@ -492,12 +524,7 @@ class DDNSEngine:
                     result["errors"] += 1
                     log.warning("verify: record %s not in CF anymore", rec.record_name)
                     continue
-                desired_drift = (
-                    cf_rec.get("content") != target_ip
-                    or bool(cf_rec.get("proxied")) != bool(rec.proxied)
-                    or int(cf_rec.get("ttl", 1)) != int(rec.ttl)
-                )
-                if not desired_drift:
+                if cf_rec.get("content") == target_ip:
                     result["in_sync"] += 1
                     continue
                 await self.cf.update_dns_record(

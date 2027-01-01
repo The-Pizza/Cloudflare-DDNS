@@ -234,3 +234,24 @@ async def test_reconcile_explicit_content():
     assert len(eng.cf.created) == 1
     assert eng.cf.created[0]["ip"] == "192.0.2.50"
     assert eng.cf.created[0]["proxied"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("desired,patched,final", [(None, [], True), (False, [{"proxied": False}], False)])
+async def test_adopt_changes_proxy_only_when_annotated(desired, patched, final):
+    _add_host(host="app.witschger.net", managed=True, desired_type="A", desired_proxied=desired)
+    eng = DDNSEngine()
+    eng.cf = FakeCF(ZONES, records_by_zone={"z1": [
+        {"id": "r1", "type": "A", "name": "app.witschger.net", "content": "198.51.100.9", "proxied": True, "ttl": 1}]})
+    calls = []
+
+    async def patch(zone_id, record_id, **fields):
+        calls.append(fields)
+    eng.cf.patch_dns_record = patch
+    await eng.reconcile_annotation_managed("203.0.113.5", None)
+    assert calls == patched
+    sess = get_session()
+    try:
+        assert sess.query(ManagedRecord).one().proxied is final
+    finally:
+        sess.close()
