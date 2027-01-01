@@ -193,14 +193,16 @@ def _row(row_id):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("live_id", ["r-old", "r-new"])
-async def test_run_once_never_overwrites_a_tunnel(monkeypatch, live_id):
-    """Covers both an id converted in place and an A record replaced by a tunnel."""
+@pytest.mark.parametrize("target", [TUNNEL, "other.example.net"])
+@pytest.mark.parametrize("last_ip", ["198.51.100.1", "203.0.113.5"])
+async def test_run_once_releases_a_name_a_cname_owns(monkeypatch, live_id, target, last_ip):
+    """In-place and replaced records, tunnel or not, whether or not the IP changed."""
     rid = _add_record(zone_id="z1", zone_name="example.com", record_id="r-old",
-                      record_name="app.example.com", record_type="A", enabled=True, last_ip="198.51.100.1")
-    cf = FakeCF({"z1": [{"id": live_id, "name": "app.example.com", "type": "CNAME", "content": TUNNEL}]})
+                      record_name="app.example.com", record_type="A", enabled=True, last_ip=last_ip)
+    cf = FakeCF({"z1": [{"id": live_id, "name": "app.example.com", "type": "CNAME", "content": target}]})
     await _engine(monkeypatch, cf).run_once()
     assert cf.updates == []
-    assert _row(rid).enabled is True
+    assert _row(rid).enabled is False
 
 
 @pytest.mark.asyncio
@@ -230,3 +232,64 @@ async def test_run_once_stops_only_when_the_record_is_gone(monkeypatch, body, st
     cf.update_dns_record = fail
     await _engine(monkeypatch, cf).run_once()
     assert _row(rid).enabled is still_enabled
+
+
+@pytest.mark.asyncio
+async def test_update_keeps_live_proxy_and_ttl(monkeypatch):
+    rid = _add_record(zone_id="z1", zone_name="example.com", record_id="r-a", record_name="app.example.com",
+                      record_type="A", enabled=True, proxied=True, ttl=1, last_ip="198.51.100.1")
+    cf = FakeCF({"z1": [{"id": "r-a", "name": "app.example.com", "type": "A",
+                         "content": "198.51.100.1", "proxied": False, "ttl": 300}]})
+    eng = _engine(monkeypatch, cf)
+    await eng.run_once()
+    assert [(u["ip"], u["proxied"], u["ttl"]) for u in cf.updates] == [("203.0.113.5", False, 300)]
+    assert (_row(rid).proxied, _row(rid).ttl) == (False, 300)
+
+
+@pytest.mark.asyncio
+async def test_resync_runs_on_its_interval_only(monkeypatch):
+    _add_record(zone_id="z1", zone_name="example.com", record_id="r-a", record_name="app.example.com",
+                record_type="A", enabled=True, last_ip="203.0.113.5")
+    cf = FakeCF({"z1": [{"id": "r-a", "name": "app.example.com", "type": "A", "content": "203.0.113.5"}]})
+    calls = []
+    real = cf.list_dns_records
+
+    async def counted(zone_id):
+        calls.append(zone_id)
+        return await real(zone_id)
+    cf.list_dns_records = counted
+    eng = _engine(monkeypatch, cf)
+    await eng.run_once()
+    await eng.run_once()
+    assert len(calls) == 1
+    eng._last_resync -= 3600
+    await eng.run_once()
+    assert len(calls) == 2
+    assert cf.updates == []
+
+
+@pytest.mark.asyncio
+async def test_import_uses_live_settings_and_respects_disabled_rows(monkeypatch, tmp_path):
+    cfg = tmp_path / "records.json"
+    cfg.write_text('[{"name": "new", "zone": "example.com", "proxied": true},'
+                   ' {"name": "off", "zone": "example.com", "proxied": true}]')
+    monkeypatch.setattr("core.ddns_engine.settings.config_path", str(cfg))
+    monkeypatch.setattr("core.ddns_engine.settings.import_legacy_config", True)
+    _add_record(zone_id="z1", zone_name="example.com", record_id="r-old", record_name="off.example.com",
+                record_type="A", enabled=False)
+    cf = FakeCF({"z1": [
+        {"id": "r-new", "name": "new.example.com", "type": "A", "proxied": False, "ttl": 300},
+        {"id": "r-off", "name": "off.example.com", "type": "A", "proxied": False, "ttl": 1},
+    ]})
+
+    async def zones():
+        return [{"id": "z1", "name": "example.com"}]
+    cf.list_zones = zones
+    assert await _engine(monkeypatch, cf).import_legacy_config() == 1
+    sess = get_session()
+    try:
+        rows = {r.record_name: (r.enabled, r.proxied, r.ttl) for r in sess.query(ManagedRecord).all()}
+    finally:
+        sess.close()
+    assert rows["new.example.com"] == (True, False, 300)
+    assert rows["off.example.com"][0] is False

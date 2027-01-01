@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.2] - 2027-01-01
+
+### Changed
+- A hostname that has become a CNAME, including a cloudflared tunnel, is now
+  disabled instead of skipped on each pass. Re-enable it in the UI if it goes
+  back to an A or AAAA record.
+- Every enabled record is checked against Cloudflare at startup and every
+  `CF_RESYNC_INTERVAL_SECONDS` (default 1 hour), not only when the IP changes.
+  The setting existed but was not used.
+- Cloudflare's proxy and TTL settings win over the saved ones, so an update only
+  changes the address. Explicit annotations still apply when a record is adopted.
+
+### Fixed
+- Plain CNAME records are no longer overwritten; only tunnel CNAMEs were protected.
+- The `records.json` import no longer resets a record's proxy setting, or brings
+  back a hostname that was disabled.
+
 ## [0.9.1] - 2026-12-30
 
 ### Fixed

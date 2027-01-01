@@ -153,6 +153,8 @@ async def toggle_record(zone_id: str, record_id: str, body: ToggleRequest):
     target = next((r for r in records if r["id"] == record_id), None)
     if not target:
         raise HTTPException(404, "Record not found in zone")
+    if body.enabled and target["type"] not in ("A", "AAAA"):
+        raise HTTPException(409, f"{target['name']} is a {target['type']} record; only A and AAAA can be managed")
     zones = await _cf().list_zones()
     zone = next((z for z in zones if z["id"] == zone_id), None)
     if not zone:
